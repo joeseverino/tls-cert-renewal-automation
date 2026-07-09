@@ -5,13 +5,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG_FILE="$SCRIPT_DIR/config.env"
 CF_INI=""
 
-USAGE="Usage: $(basename "$0") [check | dry-run | verify | ssl-status | run]
+USAGE="Usage: $(basename "$0") [check | dry-run | verify | ssl-status | deploy | run]
 
-  check       — test config, local dependencies, Cloudflare token, SSH, and cPanel UAPI
-  dry-run     — full certbot dry run against staging; no real cert issued
+  check       — test config, local dependencies, Cloudflare token, and edge VPS access
+  dry-run     — full certbot dry run against staging; no real cert issued (needs sudo)
   verify      — check the public/edge TLS cert on each configured verify domain
-  ssl-status  — show public/edge TLS status plus cPanel origin SSL inventory
-  run         — issue/renew cert and deploy to server via cPanel UAPI; default
+  ssl-status  — show public/edge TLS status for the configured domains
+  deploy      — push the already-issued cert to the edge VPS (Caddy) and reload
+  run         — issue/renew cert, then deploy to the edge VPS; default (needs sudo)
 "
 
 CMD="${1:-run}"
@@ -24,6 +25,34 @@ warn() { echo "  ! $*"; }
 
 cleanup() {
   [[ -n "${CF_INI:-}" && -f "$CF_INI" ]] && rm -f "$CF_INI"
+}
+
+# ssh/scp must run as the real user even when the script runs under sudo —
+# the edge host alias and keys live in the user's ~/.ssh/config, not root's.
+as_user() {
+  if [[ $EUID -eq 0 && -n "${SUDO_USER:-}" ]]; then
+    sudo -u "$SUDO_USER" "$@"
+  else
+    "$@"
+  fi
+}
+
+# Read a root-owned cert file whether or not the script was invoked with sudo.
+read_cert_file() {
+  local src="$1" dest="$2"
+
+  if [[ -r "$src" ]]; then
+    cat "$src" > "$dest"
+  else
+    sudo cat "$src" > "$dest"
+  fi
+}
+
+require_root() {
+  [[ $EUID -eq 0 ]] || {
+    echo "ERROR: certbot needs root — rerun with: sudo $(basename "$0") $CMD" >&2
+    exit 1
+  }
 }
 
 # ── Config ────────────────────────────────────────────────────────────────────
@@ -41,8 +70,8 @@ load_config() {
   : "${CERT_NAME:?Set CERT_NAME in config.env}"
   : "${CERTBOT_DOMAINS:?Set CERTBOT_DOMAINS in config.env}"
   : "${CLOUDFLARE_API_TOKEN:?Set CLOUDFLARE_API_TOKEN in config.env}"
-  : "${SSH_HOST:?Set SSH_HOST in config.env}"
-  : "${CPANEL_DOMAINS:?Set CPANEL_DOMAINS in config.env}"
+  : "${VPS_HOST:?Set VPS_HOST in config.env}"
+  : "${VPS_CERT_DIR:?Set VPS_CERT_DIR in config.env}"
   : "${VERIFY_DOMAINS:?Set VERIFY_DOMAINS in config.env}"
 
   CERT_LIVE="/etc/letsencrypt/live/$CERT_NAME"
@@ -73,7 +102,7 @@ print_public_tls_status() {
 
   echo "$heading"
   echo "    Note: if a domain is proxied through Cloudflare, this shows the Cloudflare edge certificate."
-  echo "          The cPanel/UAPI section shows the origin-side certificate inventory."
+  echo "          Hosts served directly by Caddy on the VPS show the Let's Encrypt origin cert."
 
   local domain pem cert_pem subject issuer expiry expiry_epoch now_epoch days_left sans status_label
 
@@ -141,74 +170,87 @@ print_public_tls_status() {
   done
 }
 
-# ── cPanel UAPI install ───────────────────────────────────────────────────────
+# ── VPS deploy (Caddy on the edge) ────────────────────────────────────────────
 
-cpanel_install_cert() {
-  local domain="$1"
-  echo "  Installing $domain ..."
+deploy_cert() {
+  echo "==> Deploying cert to VPS ($VPS_HOST) ..."
 
-  local cert_pem key_pem chain_pem result
+  local tmpdir
+  tmpdir="$(mktemp -d)"
 
-  cert_pem="$(cat "$CERT_LIVE/cert.pem")"
-  key_pem="$(cat "$CERT_LIVE/privkey.pem")"
-  chain_pem="$(cat "$CERT_LIVE/chain.pem")"
+  read_cert_file "$CERT_LIVE/fullchain.pem" "$tmpdir/fullchain.pem"
+  read_cert_file "$CERT_LIVE/privkey.pem" "$tmpdir/privkey.pem"
+  chmod 644 "$tmpdir/fullchain.pem"
+  chmod 600 "$tmpdir/privkey.pem"
 
-  result="$(
-    ssh "$SSH_HOST" DOMAIN="$domain" bash <<EOF
-set -euo pipefail
+  local deployed_expiry
+  deployed_expiry="$(openssl x509 -in "$tmpdir/fullchain.pem" -noout -enddate | cut -d= -f2)"
 
-tmpdir="\$(mktemp -d)"
-trap 'rm -rf "\$tmpdir"' EXIT
+  as_user scp "$tmpdir/fullchain.pem" "$tmpdir/privkey.pem" "$VPS_HOST:/tmp/"
+  rm -rf "$tmpdir"
 
-cat > "\$tmpdir/cert.pem" <<'CERT_EOF'
-$cert_pem
-CERT_EOF
+  # --force: a plain reload no-ops when the Caddyfile text is unchanged and
+  # never re-reads cert files that changed underneath it.
+  as_user ssh "$VPS_HOST" "
+    sudo mv /tmp/fullchain.pem /tmp/privkey.pem ${VPS_CERT_DIR}/
+    sudo chmod 644 ${VPS_CERT_DIR}/fullchain.pem
+    sudo chmod 600 ${VPS_CERT_DIR}/privkey.pem
+    sudo docker exec caddy caddy reload --config /etc/caddy/Caddyfile --force
+  "
 
-cat > "\$tmpdir/privkey.pem" <<'KEY_EOF'
-$key_pem
-KEY_EOF
+  ok "cert deployed and Caddy reloaded"
 
-cat > "\$tmpdir/chain.pem" <<'CHAIN_EOF'
-$chain_pem
-CHAIN_EOF
+  if [[ -n "${VPS_VERIFY_DOMAIN:-}" ]]; then
+    echo ""
+    echo "==> Verifying $VPS_VERIFY_DOMAIN serves the renewed cert ..."
 
-uapi --output=json SSL install_ssl \\
-  domain="\$DOMAIN" \\
-  cert="\$(cat "\$tmpdir/cert.pem")" \\
-  key="\$(cat "\$tmpdir/privkey.pem")" \\
-  cabundle="\$(cat "\$tmpdir/chain.pem")"
-EOF
-  )"
+    local live_expiry
+    live_expiry="$(
+      echo | openssl s_client -connect "$VPS_VERIFY_DOMAIN:443" -servername "$VPS_VERIFY_DOMAIN" 2>/dev/null \
+        | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2
+    )"
 
-  python3 - "$domain" "$result" <<'PY'
-import json
-import sys
+    if [[ -z "$live_expiry" ]]; then
+      fail "could not read live cert from $VPS_VERIFY_DOMAIN"
+      return 1
+    fi
 
-domain = sys.argv[1]
-raw = sys.argv[2].strip()
+    if [[ "$live_expiry" == "$deployed_expiry" ]]; then
+      ok "$VPS_VERIFY_DOMAIN now serving the deployed cert (expires: $live_expiry)"
+    else
+      fail "$VPS_VERIFY_DOMAIN still serving a different cert (live: $live_expiry, deployed: $deployed_expiry)"
+      return 1
+    fi
+  fi
 
-try:
-    payload = json.loads(raw)
-except json.JSONDecodeError:
-    print(f"  ✗ {domain} — could not parse UAPI install response")
-    print(raw)
-    sys.exit(1)
+  close_life_cycle "$deployed_expiry"
+}
 
-result = payload.get("result", payload)
+# Close the renewal cycle in the Life system: the Apple Reminder for this
+# cycle is checked off and the next one is derived from the new expiry.
+# Warn-only — the cert deploy already succeeded.
+close_life_cycle() {
+  [[ -n "${LIFE_RENEWAL_SLUG:-}" ]] || return 0
 
-if result.get("status") == 1:
-    print(f"  ✓ {domain} — installed")
-    sys.exit(0)
+  local expiry="$1" epoch next_renews life_bin
+  epoch="$(parse_cert_expiry_epoch "$expiry" || true)"
+  [[ -n "$epoch" ]] || { warn "could not parse cert expiry for the Life renewal"; return 0; }
+  next_renews="$(date -j -r "$epoch" +%Y-%m-%d 2>/dev/null || date -d "@$epoch" +%Y-%m-%d)"
 
-print(f"  ✗ {domain} — cPanel UAPI error")
+  echo ""
+  echo "==> Closing the Life renewal cycle ($LIFE_RENEWAL_SLUG → renews $next_renews) ..."
+  # Login shell so the user's PATH resolves even when `run` executes under sudo.
+  life_bin="$(as_user sh -lc 'command -v life' 2>/dev/null || true)"
+  if [[ -z "$life_bin" ]]; then
+    warn "life CLI not found — run manually: life renew $LIFE_RENEWAL_SLUG --renews $next_renews"
+    return 0
+  fi
 
-for key in ("errors", "messages", "warnings", "metadata"):
-    value = result.get(key)
-    if value:
-        print(f"    {key}: {value}")
-
-sys.exit(1)
-PY
+  if as_user "$life_bin" renew "$LIFE_RENEWAL_SLUG" --renews "$next_renews"; then
+    ok "Reminders cycled — this cycle checked off, next act-by derived"
+  else
+    warn "life renew failed — run manually: life renew $LIFE_RENEWAL_SLUG --renews $next_renews"
+  fi
 }
 
 # ── check ─────────────────────────────────────────────────────────────────────
@@ -222,7 +264,7 @@ cmd_check() {
 
   echo ""
   echo "--- Local dependencies ---"
-  for cmd in certbot curl ssh openssl python3; do
+  for cmd in certbot curl ssh openssl; do
     command -v "$cmd" >/dev/null \
       && ok "$cmd found" \
       || { fail "$cmd not found"; pass=false; }
@@ -241,7 +283,6 @@ cmd_check() {
     || { fail "Cloudflare token is still placeholder"; pass=false; }
 
   [[ -n "$CERTBOT_DOMAINS" ]] && ok "CERTBOT_DOMAINS set: $CERTBOT_DOMAINS" || { fail "CERTBOT_DOMAINS empty"; pass=false; }
-  [[ -n "$CPANEL_DOMAINS" ]] && ok "CPANEL_DOMAINS set: $CPANEL_DOMAINS" || { fail "CPANEL_DOMAINS empty"; pass=false; }
   [[ -n "$VERIFY_DOMAINS" ]] && ok "VERIFY_DOMAINS set: $VERIFY_DOMAINS" || { fail "VERIFY_DOMAINS empty"; pass=false; }
 
   echo ""
@@ -258,26 +299,21 @@ cmd_check() {
     || { fail "HTTP $cf_status — check token permissions; Certbot DNS challenge needs DNS edit access"; pass=false; }
 
   echo ""
-  echo "--- SSH ($SSH_HOST) ---"
+  echo "--- Edge VPS ($VPS_HOST) ---"
   local remote_identity
 
-  if remote_identity="$(ssh -o ConnectTimeout=10 -o BatchMode=yes "$SSH_HOST" 'printf "%s %s\n" "$(whoami)" "$(hostname)"' 2>/dev/null)"; then
+  if remote_identity="$(as_user ssh -o ConnectTimeout=10 -o BatchMode=yes "$VPS_HOST" 'printf "%s %s\n" "$(whoami)" "$(hostname)"' 2>/dev/null)"; then
     ok "connected as $remote_identity"
+
+    as_user ssh "$VPS_HOST" "test -d ${VPS_CERT_DIR}" &>/dev/null \
+      && ok "cert dir present: $VPS_CERT_DIR" \
+      || { fail "cert dir missing: $VPS_CERT_DIR"; pass=false; }
+
+    as_user ssh "$VPS_HOST" 'sudo docker ps --format "{{.Names}}"' 2>/dev/null | grep -qx 'caddy' \
+      && ok "caddy container running" \
+      || { fail "caddy container not running"; pass=false; }
   else
     fail "SSH failed"
-    pass=false
-  fi
-
-  echo ""
-  echo "--- cPanel UAPI ---"
-  ssh "$SSH_HOST" 'command -v uapi' &>/dev/null \
-    && ok "uapi found" \
-    || { fail "uapi not found on remote"; pass=false; }
-
-  if ssh "$SSH_HOST" 'uapi --output=json SSL list_certs >/dev/null 2>&1'; then
-    ok "SSL list_certs callable"
-  else
-    fail "SSL list_certs failed"
     pass=false
   fi
 
@@ -293,6 +329,7 @@ cmd_check() {
 # ── dry-run ───────────────────────────────────────────────────────────────────
 
 cmd_dry_run() {
+  require_root
   load_config
 
   echo "==> Certbot dry-run using Cloudflare DNS challenge ..."
@@ -322,185 +359,20 @@ cmd_verify() {
 
 cmd_ssl_status() {
   load_config
-
   print_public_tls_status "--- Public edge TLS status ---"
-
-  echo ""
-  echo "--- cPanel origin SSL inventory ---"
-
-  if ! ssh "$SSH_HOST" 'command -v uapi' &>/dev/null; then
-    fail "uapi not found on remote"
-    return 1
-  fi
-
-  echo ""
-  echo "  Installed SSL hosts:"
-
-  local installed_hosts_json
-  installed_hosts_json="$(ssh "$SSH_HOST" 'uapi --output=json SSL installed_hosts 2>/dev/null' || true)"
-
-  python3 - "$installed_hosts_json" <<'PY'
-import json
-import sys
-
-raw = sys.argv[1].strip()
-
-if not raw:
-    print("    No output from UAPI installed_hosts.")
-    sys.exit(0)
-
-try:
-    payload = json.loads(raw)
-except json.JSONDecodeError:
-    print("    Could not parse installed_hosts JSON output.")
-    print(raw)
-    sys.exit(0)
-
-result = payload.get("result", payload)
-
-if result.get("status") != 1:
-    print("    UAPI installed_hosts returned an error.")
-    for key in ("errors", "messages", "warnings", "metadata"):
-        value = result.get(key)
-        if value:
-            print(f"    {key}: {value}")
-    sys.exit(0)
-
-data = result.get("data", [])
-
-if not data:
-    print("    No installed SSL hosts returned.")
-    sys.exit(0)
-
-for item in data:
-    domain = (
-        item.get("domain")
-        or item.get("servername")
-        or item.get("host")
-        or item.get("vhost_name")
-        or "unknown-domain"
-    )
-    print(f"    - {domain}")
-PY
-
-  echo ""
-  echo "  Stored SSL certificates:"
-
-  local certs_json
-  certs_json="$(ssh "$SSH_HOST" 'uapi --output=json SSL list_certs 2>/dev/null' || true)"
-
-  python3 - "$certs_json" <<'PY'
-import json
-import sys
-from datetime import datetime, timezone
-
-raw = sys.argv[1].strip()
-
-if not raw:
-    print("    No output from UAPI list_certs.")
-    sys.exit(0)
-
-try:
-    payload = json.loads(raw)
-except json.JSONDecodeError:
-    print("    Could not parse list_certs JSON output.")
-    print(raw)
-    sys.exit(0)
-
-result = payload.get("result", payload)
-
-if result.get("status") != 1:
-    print("    UAPI list_certs returned an error.")
-    for key in ("errors", "messages", "warnings", "metadata"):
-        value = result.get(key)
-        if value:
-            print(f"    {key}: {value}")
-    sys.exit(0)
-
-data = result.get("data", [])
-
-if not data:
-    print("    No stored SSL certificates returned.")
-    sys.exit(0)
-
-def fmt_epoch(value):
-    if value in (None, "", "unknown"):
-        return "unknown", None
-
-    try:
-        epoch = int(value)
-        dt = datetime.fromtimestamp(epoch, tz=timezone.utc)
-        days_left = (dt - datetime.now(timezone.utc)).days
-        return dt.strftime("%Y-%m-%d %H:%M:%S UTC"), days_left
-    except (TypeError, ValueError, OSError):
-        return str(value), None
-
-for cert in data:
-    common_name = cert.get("subject.commonName", "unknown CN")
-    issuer_org = cert.get("issuer.organizationName", "")
-    issuer_cn = cert.get("issuer.commonName", "")
-    issuer = " ".join(part for part in (issuer_org, issuer_cn) if part) or "unknown issuer"
-
-    not_after, days_left = fmt_epoch(cert.get("not_after"))
-    not_before, _ = fmt_epoch(cert.get("not_before"))
-
-    domains = cert.get("domains", [])
-    friendly_name = cert.get("friendly_name", "")
-
-    validation_type = cert.get("validation_type", "unknown")
-    key_algorithm = cert.get("key_algorithm", "unknown")
-    signature_algorithm = cert.get("signature_algorithm", "unknown")
-
-    if days_left is None:
-        status = "UNKNOWN"
-    elif days_left < 0:
-        status = "EXPIRED"
-    elif days_left < 15:
-        status = "EXPIRING SOON"
-    else:
-        status = "VALID"
-
-    print(f"    - {common_name}")
-    print(f"      status:      {status}")
-    if days_left is not None:
-        print(f"      days left:   {days_left}")
-    print(f"      issuer:      {issuer}")
-    print(f"      valid from:  {not_before}")
-    print(f"      expires:     {not_after}")
-    print(f"      validation:  {validation_type}")
-    print(f"      key:         {key_algorithm}")
-    print(f"      signature:   {signature_algorithm}")
-
-    if domains:
-        print("      domains:")
-        for domain in domains:
-            print(f"        - {domain}")
-    elif friendly_name:
-        print(f"      domains:     {friendly_name}")
-PY
 }
 
-# ── VPS deploy ───────────────────────────────────────────────────────────────
+# ── deploy ────────────────────────────────────────────────────────────────────
 
-vps_deploy_cert() {
-  [[ -n "${VPS_HOST:-}" ]] || { warn "VPS_HOST not set — skipping VPS deploy"; return 0; }
-
-  echo "==> Deploying cert to VPS ($VPS_HOST) ..."
-
-  scp "$CERT_LIVE/fullchain.pem" "$CERT_LIVE/privkey.pem" "$VPS_HOST:/tmp/"
-  ssh "$VPS_HOST" "
-    sudo mv /tmp/fullchain.pem /tmp/privkey.pem ${VPS_CERT_DIR}/
-    sudo chmod 644 ${VPS_CERT_DIR}/fullchain.pem
-    sudo chmod 600 ${VPS_CERT_DIR}/privkey.pem
-    sudo docker exec caddy caddy reload --config /etc/caddy/Caddyfile
-  "
-
-  ok "cert deployed and Caddy reloaded"
+cmd_deploy() {
+  load_config
+  deploy_cert
 }
 
 # ── run ───────────────────────────────────────────────────────────────────────
 
 cmd_run() {
+  require_root
   load_config
 
   echo "==> Issuing/renewing certificate via Cloudflare DNS challenge ..."
@@ -529,16 +401,7 @@ cmd_run() {
   openssl x509 -in "$CERT_LIVE/fullchain.pem" -noout -subject -issuer -dates
 
   echo ""
-  echo "==> Installing via cPanel UAPI ..."
-  for domain in $CPANEL_DOMAINS; do
-    cpanel_install_cert "$domain"
-  done
-
-  echo ""
-  echo "✓ Install complete."
-
-  echo ""
-  vps_deploy_cert
+  deploy_cert
 
   echo ""
   echo "==> Verifying SSL status ..."
@@ -552,6 +415,7 @@ case "$CMD" in
   dry-run)      cmd_dry_run ;;
   verify)       cmd_verify ;;
   ssl-status)   cmd_ssl_status ;;
+  deploy)       cmd_deploy ;;
   run)          cmd_run ;;
   -h|--help)    echo "$USAGE" ;;
   *)            echo "Unknown command: $CMD"; echo "$USAGE"; exit 1 ;;
