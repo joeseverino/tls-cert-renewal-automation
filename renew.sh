@@ -7,12 +7,16 @@ CF_INI=""
 
 USAGE="Usage: $(basename "$0") [check | dry-run | verify | ssl-status | deploy | run]
 
-  check       — test config, local dependencies, Cloudflare token, and edge VPS access
+  check       — test config, local dependencies, Cloudflare token, and each configured deploy target
   dry-run     — full certbot dry run against staging; no real cert issued (needs sudo)
   verify      — check the public/edge TLS cert on each configured verify domain
-  ssl-status  — show public/edge TLS status for the configured domains
-  deploy      — push the already-issued cert to the edge VPS (Caddy) and reload
-  run         — issue/renew cert, then deploy to the edge VPS; default (needs sudo)
+  ssl-status  — show public/edge TLS status, plus the cPanel origin inventory when configured
+  deploy      — push the already-issued cert to the configured targets, no reissue
+  run         — issue/renew cert, then deploy to the configured targets; default (needs sudo)
+
+Deploy targets (configure either or both in config.env):
+  cPanel/UAPI — set SSH_HOST + CPANEL_DOMAINS
+  Caddy VPS   — set VPS_HOST (+ VPS_CERT_DIR, VPS_VERIFY_DOMAIN)
 "
 
 CMD="${1:-run}"
@@ -28,7 +32,7 @@ cleanup() {
 }
 
 # ssh/scp must run as the real user even when the script runs under sudo —
-# the edge host alias and keys live in the user's ~/.ssh/config, not root's.
+# host aliases and keys live in the user's ~/.ssh/config, not root's.
 as_user() {
   if [[ $EUID -eq 0 && -n "${SUDO_USER:-}" ]]; then
     sudo -u "$SUDO_USER" "$@"
@@ -70,9 +74,15 @@ load_config() {
   : "${CERT_NAME:?Set CERT_NAME in config.env}"
   : "${CERTBOT_DOMAINS:?Set CERTBOT_DOMAINS in config.env}"
   : "${CLOUDFLARE_API_TOKEN:?Set CLOUDFLARE_API_TOKEN in config.env}"
-  : "${VPS_HOST:?Set VPS_HOST in config.env}"
-  : "${VPS_CERT_DIR:?Set VPS_CERT_DIR in config.env}"
   : "${VERIFY_DOMAINS:?Set VERIFY_DOMAINS in config.env}"
+
+  # Deploy targets are pluggable — any combination may be configured.
+  CPANEL_ENABLED=false
+  [[ -n "${SSH_HOST:-}" && -n "${CPANEL_DOMAINS:-}" ]] && CPANEL_ENABLED=true
+
+  VPS_ENABLED=false
+  [[ -n "${VPS_HOST:-}" ]] && VPS_ENABLED=true
+  VPS_CERT_DIR="${VPS_CERT_DIR:-/opt/apps/caddy/certs}"
 
   CERT_LIVE="/etc/letsencrypt/live/$CERT_NAME"
 
@@ -97,12 +107,21 @@ parse_cert_expiry_epoch() {
     || date -d "$expiry" +%s 2>/dev/null
 }
 
+local_cert_expiry() {
+  local tmp expiry
+  tmp="$(mktemp)"
+  read_cert_file "$CERT_LIVE/fullchain.pem" "$tmp"
+  expiry="$(openssl x509 -in "$tmp" -noout -enddate | cut -d= -f2)"
+  rm -f "$tmp"
+  echo "$expiry"
+}
+
 print_public_tls_status() {
   local heading="${1:---- Public edge TLS status ---}"
 
   echo "$heading"
   echo "    Note: if a domain is proxied through Cloudflare, this shows the Cloudflare edge certificate."
-  echo "          Hosts served directly by Caddy on the VPS show the Let's Encrypt origin cert."
+  echo "          Hosts served directly by the origin show the Let's Encrypt origin cert."
 
   local domain pem cert_pem subject issuer expiry expiry_epoch now_epoch days_left sans status_label
 
@@ -170,9 +189,241 @@ print_public_tls_status() {
   done
 }
 
-# ── VPS deploy (Caddy on the edge) ────────────────────────────────────────────
+# ── Deploy target: cPanel via UAPI ────────────────────────────────────────────
 
-deploy_cert() {
+cpanel_install_cert() {
+  local domain="$1"
+  echo "  Installing $domain ..."
+
+  local tmpdir cert_pem key_pem chain_pem result
+  tmpdir="$(mktemp -d)"
+  read_cert_file "$CERT_LIVE/cert.pem" "$tmpdir/cert.pem"
+  read_cert_file "$CERT_LIVE/privkey.pem" "$tmpdir/privkey.pem"
+  read_cert_file "$CERT_LIVE/chain.pem" "$tmpdir/chain.pem"
+  cert_pem="$(cat "$tmpdir/cert.pem")"
+  key_pem="$(cat "$tmpdir/privkey.pem")"
+  chain_pem="$(cat "$tmpdir/chain.pem")"
+  rm -rf "$tmpdir"
+
+  result="$(
+    as_user ssh "$SSH_HOST" DOMAIN="$domain" bash <<EOF
+set -euo pipefail
+
+tmpdir="\$(mktemp -d)"
+trap 'rm -rf "\$tmpdir"' EXIT
+
+cat > "\$tmpdir/cert.pem" <<'CERT_EOF'
+$cert_pem
+CERT_EOF
+
+cat > "\$tmpdir/privkey.pem" <<'KEY_EOF'
+$key_pem
+KEY_EOF
+
+cat > "\$tmpdir/chain.pem" <<'CHAIN_EOF'
+$chain_pem
+CHAIN_EOF
+
+uapi --output=json SSL install_ssl \\
+  domain="\$DOMAIN" \\
+  cert="\$(cat "\$tmpdir/cert.pem")" \\
+  key="\$(cat "\$tmpdir/privkey.pem")" \\
+  cabundle="\$(cat "\$tmpdir/chain.pem")"
+EOF
+  )"
+
+  python3 - "$domain" "$result" <<'PY'
+import json
+import sys
+
+domain = sys.argv[1]
+raw = sys.argv[2].strip()
+
+try:
+    payload = json.loads(raw)
+except json.JSONDecodeError:
+    print(f"  ✗ {domain} — could not parse UAPI install response")
+    print(raw)
+    sys.exit(1)
+
+result = payload.get("result", payload)
+
+if result.get("status") == 1:
+    print(f"  ✓ {domain} — installed")
+    sys.exit(0)
+
+print(f"  ✗ {domain} — cPanel UAPI error")
+
+for key in ("errors", "messages", "warnings", "metadata"):
+    value = result.get(key)
+    if value:
+        print(f"    {key}: {value}")
+
+sys.exit(1)
+PY
+}
+
+print_cpanel_inventory() {
+  echo ""
+  echo "--- cPanel origin SSL inventory ---"
+
+  if ! as_user ssh "$SSH_HOST" 'command -v uapi' &>/dev/null; then
+    fail "uapi not found on remote"
+    return 1
+  fi
+
+  echo ""
+  echo "  Installed SSL hosts:"
+
+  local installed_hosts_json
+  installed_hosts_json="$(as_user ssh "$SSH_HOST" 'uapi --output=json SSL installed_hosts 2>/dev/null' || true)"
+
+  python3 - "$installed_hosts_json" <<'PY'
+import json
+import sys
+
+raw = sys.argv[1].strip()
+
+if not raw:
+    print("    No output from UAPI installed_hosts.")
+    sys.exit(0)
+
+try:
+    payload = json.loads(raw)
+except json.JSONDecodeError:
+    print("    Could not parse installed_hosts JSON output.")
+    print(raw)
+    sys.exit(0)
+
+result = payload.get("result", payload)
+
+if result.get("status") != 1:
+    print("    UAPI installed_hosts returned an error.")
+    for key in ("errors", "messages", "warnings", "metadata"):
+        value = result.get(key)
+        if value:
+            print(f"    {key}: {value}")
+    sys.exit(0)
+
+data = result.get("data", [])
+
+if not data:
+    print("    No installed SSL hosts returned.")
+    sys.exit(0)
+
+for item in data:
+    domain = (
+        item.get("domain")
+        or item.get("servername")
+        or item.get("host")
+        or item.get("vhost_name")
+        or "unknown-domain"
+    )
+    print(f"    - {domain}")
+PY
+
+  echo ""
+  echo "  Stored SSL certificates:"
+
+  local certs_json
+  certs_json="$(as_user ssh "$SSH_HOST" 'uapi --output=json SSL list_certs 2>/dev/null' || true)"
+
+  python3 - "$certs_json" <<'PY'
+import json
+import sys
+from datetime import datetime, timezone
+
+raw = sys.argv[1].strip()
+
+if not raw:
+    print("    No output from UAPI list_certs.")
+    sys.exit(0)
+
+try:
+    payload = json.loads(raw)
+except json.JSONDecodeError:
+    print("    Could not parse list_certs JSON output.")
+    print(raw)
+    sys.exit(0)
+
+result = payload.get("result", payload)
+
+if result.get("status") != 1:
+    print("    UAPI list_certs returned an error.")
+    for key in ("errors", "messages", "warnings", "metadata"):
+        value = result.get(key)
+        if value:
+            print(f"    {key}: {value}")
+    sys.exit(0)
+
+data = result.get("data", [])
+
+if not data:
+    print("    No stored SSL certificates returned.")
+    sys.exit(0)
+
+def fmt_epoch(value):
+    if value in (None, "", "unknown"):
+        return "unknown", None
+
+    try:
+        epoch = int(value)
+        dt = datetime.fromtimestamp(epoch, tz=timezone.utc)
+        days_left = (dt - datetime.now(timezone.utc)).days
+        return dt.strftime("%Y-%m-%d %H:%M:%S UTC"), days_left
+    except (TypeError, ValueError, OSError):
+        return str(value), None
+
+for cert in data:
+    common_name = cert.get("subject.commonName", "unknown CN")
+    issuer_org = cert.get("issuer.organizationName", "")
+    issuer_cn = cert.get("issuer.commonName", "")
+    issuer = " ".join(part for part in (issuer_org, issuer_cn) if part) or "unknown issuer"
+
+    not_after, days_left = fmt_epoch(cert.get("not_after"))
+    not_before, _ = fmt_epoch(cert.get("not_before"))
+
+    domains = cert.get("domains", [])
+    friendly_name = cert.get("friendly_name", "")
+
+    validation_type = cert.get("validation_type", "unknown")
+    key_algorithm = cert.get("key_algorithm", "unknown")
+    signature_algorithm = cert.get("signature_algorithm", "unknown")
+
+    if days_left is None:
+        status = "UNKNOWN"
+    elif days_left < 0:
+        status = "EXPIRED"
+    elif days_left < 15:
+        status = "EXPIRING SOON"
+    else:
+        status = "VALID"
+
+    print(f"    - {common_name}")
+    print(f"      status:      {status}")
+    if days_left is not None:
+        print(f"      days left:   {days_left}")
+    print(f"      issuer:      {issuer}")
+    print(f"      valid from:  {not_before}")
+    print(f"      expires:     {not_after}")
+    print(f"      validation:  {validation_type}")
+    print(f"      key:         {key_algorithm}")
+    print(f"      signature:   {signature_algorithm}")
+
+    if domains:
+        print("      domains:")
+        for domain in domains:
+            print(f"        - {domain}")
+    elif friendly_name:
+        print(f"      domains:     {friendly_name}")
+PY
+}
+
+# ── Deploy target: Caddy VPS ──────────────────────────────────────────────────
+
+deploy_vps() {
+  local deployed_expiry="$1"
+
   echo "==> Deploying cert to VPS ($VPS_HOST) ..."
 
   local tmpdir
@@ -182,9 +433,6 @@ deploy_cert() {
   read_cert_file "$CERT_LIVE/privkey.pem" "$tmpdir/privkey.pem"
   chmod 644 "$tmpdir/fullchain.pem"
   chmod 600 "$tmpdir/privkey.pem"
-
-  local deployed_expiry
-  deployed_expiry="$(openssl x509 -in "$tmpdir/fullchain.pem" -noout -enddate | cut -d= -f2)"
 
   as_user scp "$tmpdir/fullchain.pem" "$tmpdir/privkey.pem" "$VPS_HOST:/tmp/"
   rm -rf "$tmpdir"
@@ -222,23 +470,48 @@ deploy_cert() {
       return 1
     fi
   fi
-
-  close_life_cycle "$deployed_expiry"
 }
 
-# Close the renewal cycle in the Life system: the Apple Reminder for this
-# cycle is checked off and the next one is derived from the new expiry.
-# Warn-only — the cert deploy already succeeded.
+# ── Deploy dispatch ───────────────────────────────────────────────────────────
+
+deploy_targets() {
+  if ! $CPANEL_ENABLED && ! $VPS_ENABLED; then
+    echo "ERROR: no deploy target configured — set SSH_HOST + CPANEL_DOMAINS (cPanel) and/or VPS_HOST (Caddy VPS)." >&2
+    exit 1
+  fi
+
+  local expiry
+  expiry="$(local_cert_expiry)"
+
+  if $CPANEL_ENABLED; then
+    echo "==> Installing via cPanel UAPI ($SSH_HOST) ..."
+    local domain
+    for domain in $CPANEL_DOMAINS; do
+      cpanel_install_cert "$domain"
+    done
+    echo ""
+  fi
+
+  if $VPS_ENABLED; then
+    deploy_vps "$expiry"
+  fi
+
+  close_life_cycle "$expiry"
+}
+
+# Close the renewal cycle in the operator's renewal tracker: the Apple
+# Reminder for this cycle is checked off and the next one is derived from the
+# new expiry. Optional and warn-only — the cert deploy already succeeded.
 close_life_cycle() {
   [[ -n "${LIFE_RENEWAL_SLUG:-}" ]] || return 0
 
   local expiry="$1" epoch next_renews life_bin
   epoch="$(parse_cert_expiry_epoch "$expiry" || true)"
-  [[ -n "$epoch" ]] || { warn "could not parse cert expiry for the Life renewal"; return 0; }
+  [[ -n "$epoch" ]] || { warn "could not parse cert expiry for the renewal tracker"; return 0; }
   next_renews="$(date -j -r "$epoch" +%Y-%m-%d 2>/dev/null || date -d "@$epoch" +%Y-%m-%d)"
 
   echo ""
-  echo "==> Closing the Life renewal cycle ($LIFE_RENEWAL_SLUG → renews $next_renews) ..."
+  echo "==> Closing the renewal cycle ($LIFE_RENEWAL_SLUG → renews $next_renews) ..."
   # Login shell so the user's PATH resolves even when `run` executes under sudo.
   life_bin="$(as_user sh -lc 'command -v life' 2>/dev/null || true)"
   if [[ -z "$life_bin" ]]; then
@@ -264,7 +537,9 @@ cmd_check() {
 
   echo ""
   echo "--- Local dependencies ---"
-  for cmd in certbot curl ssh openssl; do
+  local deps=(certbot curl ssh openssl)
+  $CPANEL_ENABLED && deps+=(python3)
+  for cmd in "${deps[@]}"; do
     command -v "$cmd" >/dev/null \
       && ok "$cmd found" \
       || { fail "$cmd not found"; pass=false; }
@@ -286,6 +561,19 @@ cmd_check() {
   [[ -n "$VERIFY_DOMAINS" ]] && ok "VERIFY_DOMAINS set: $VERIFY_DOMAINS" || { fail "VERIFY_DOMAINS empty"; pass=false; }
 
   echo ""
+  echo "--- Deploy targets ---"
+  $CPANEL_ENABLED \
+    && ok "cPanel: $SSH_HOST ($CPANEL_DOMAINS)" \
+    || warn "cPanel target not configured (SSH_HOST + CPANEL_DOMAINS) — skipped"
+  $VPS_ENABLED \
+    && ok "VPS: $VPS_HOST → $VPS_CERT_DIR" \
+    || warn "VPS target not configured (VPS_HOST) — skipped"
+  if ! $CPANEL_ENABLED && ! $VPS_ENABLED; then
+    fail "no deploy target configured"
+    pass=false
+  fi
+
+  echo ""
   echo "--- Cloudflare token ---"
   local cf_status
   cf_status="$(
@@ -298,23 +586,47 @@ cmd_check() {
     && ok "token valid" \
     || { fail "HTTP $cf_status — check token permissions; Certbot DNS challenge needs DNS edit access"; pass=false; }
 
-  echo ""
-  echo "--- Edge VPS ($VPS_HOST) ---"
-  local remote_identity
+  if $CPANEL_ENABLED; then
+    echo ""
+    echo "--- cPanel target ($SSH_HOST) ---"
+    local remote_identity
+    if remote_identity="$(as_user ssh -o ConnectTimeout=10 -o BatchMode=yes "$SSH_HOST" 'printf "%s %s\n" "$(whoami)" "$(hostname)"' 2>/dev/null)"; then
+      ok "connected as $remote_identity"
 
-  if remote_identity="$(as_user ssh -o ConnectTimeout=10 -o BatchMode=yes "$VPS_HOST" 'printf "%s %s\n" "$(whoami)" "$(hostname)"' 2>/dev/null)"; then
-    ok "connected as $remote_identity"
+      as_user ssh "$SSH_HOST" 'command -v uapi' &>/dev/null \
+        && ok "uapi found" \
+        || { fail "uapi not found on remote"; pass=false; }
 
-    as_user ssh "$VPS_HOST" "test -d ${VPS_CERT_DIR}" &>/dev/null \
-      && ok "cert dir present: $VPS_CERT_DIR" \
-      || { fail "cert dir missing: $VPS_CERT_DIR"; pass=false; }
+      if as_user ssh "$SSH_HOST" 'uapi --output=json SSL list_certs >/dev/null 2>&1'; then
+        ok "SSL list_certs callable"
+      else
+        fail "SSL list_certs failed"
+        pass=false
+      fi
+    else
+      fail "SSH failed"
+      pass=false
+    fi
+  fi
 
-    as_user ssh "$VPS_HOST" 'sudo docker ps --format "{{.Names}}"' 2>/dev/null | grep -qx 'caddy' \
-      && ok "caddy container running" \
-      || { fail "caddy container not running"; pass=false; }
-  else
-    fail "SSH failed"
-    pass=false
+  if $VPS_ENABLED; then
+    echo ""
+    echo "--- VPS target ($VPS_HOST) ---"
+    local vps_identity
+    if vps_identity="$(as_user ssh -o ConnectTimeout=10 -o BatchMode=yes "$VPS_HOST" 'printf "%s %s\n" "$(whoami)" "$(hostname)"' 2>/dev/null)"; then
+      ok "connected as $vps_identity"
+
+      as_user ssh "$VPS_HOST" "test -d ${VPS_CERT_DIR}" &>/dev/null \
+        && ok "cert dir present: $VPS_CERT_DIR" \
+        || { fail "cert dir missing: $VPS_CERT_DIR"; pass=false; }
+
+      as_user ssh "$VPS_HOST" 'sudo docker ps --format "{{.Names}}"' 2>/dev/null | grep -qx 'caddy' \
+        && ok "caddy container running" \
+        || { fail "caddy container not running"; pass=false; }
+    else
+      fail "SSH failed"
+      pass=false
+    fi
   fi
 
   echo ""
@@ -360,13 +672,15 @@ cmd_verify() {
 cmd_ssl_status() {
   load_config
   print_public_tls_status "--- Public edge TLS status ---"
+  $CPANEL_ENABLED && print_cpanel_inventory
+  return 0
 }
 
 # ── deploy ────────────────────────────────────────────────────────────────────
 
 cmd_deploy() {
   load_config
-  deploy_cert
+  deploy_targets
 }
 
 # ── run ───────────────────────────────────────────────────────────────────────
@@ -401,7 +715,7 @@ cmd_run() {
   openssl x509 -in "$CERT_LIVE/fullchain.pem" -noout -subject -issuer -dates
 
   echo ""
-  deploy_cert
+  deploy_targets
 
   echo ""
   echo "==> Verifying SSL status ..."
