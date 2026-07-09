@@ -1,30 +1,29 @@
 # TLS Cert Renewal Automation
 
-Automates Let's Encrypt wildcard certificate issuance and renewal, deploys certificates to cPanel via UAPI, and provides visibility into both public (Cloudflare edge) and origin TLS.
+Automates Let's Encrypt wildcard certificate issuance and renewal, deploys the certificate to a Caddy-fronted VPS over SSH, and provides visibility into public (Cloudflare edge) and origin TLS.
 
-Stack: Certbot + Cloudflare DNS-01 + SSH + cPanel UAPI + OpenSSL
+Stack: Certbot + Cloudflare DNS-01 + SSH + Caddy + OpenSSL
 
 ---
 
 ## Overview
 
-This project provides end-to-end automation for managing TLS certificates on cPanel-hosted sites using Cloudflare-managed DNS.
+This project provides end-to-end automation for managing the origin TLS certificate for sites using Cloudflare-managed DNS, with the certificate consumed by a Caddy container on a VPS.
 
 Features:
 
 - Automated Let's Encrypt certificate issuance and renewal
 - DNS-01 validation through Cloudflare (supports wildcards)
-- Deployment to cPanel via UAPI over SSH
+- Deployment to the VPS over SSH with an automatic Caddy reload
+- Post-deploy verification of the live certificate
 - Public TLS verification using OpenSSL
-- Origin SSL inventory via cPanel UAPI
-- Clear separation between Cloudflare edge certificates and origin certificates
 
 When Cloudflare proxy is enabled:
 
-- Visitors are served Cloudflare’s edge certificate
-- Cloudflare connects to the origin server using the origin certificate
+- Visitors are served Cloudflare's edge certificate
+- Cloudflare connects to the origin using the origin certificate
 
-This project validates both layers.
+Hosts served directly by Caddy (not proxied) present the origin certificate itself.
 
 ---
 
@@ -38,13 +37,13 @@ This project validates both layers.
 
     Browser
       ↓
-    Cloudflare edge TLS certificate
+    Cloudflare edge TLS certificate (proxied hosts)
       ↓
     Cloudflare proxy
       ↓
-    cPanel origin TLS certificate
+    Caddy on the VPS — origin TLS certificate
       ↓
-    Website
+    Service
 
 ---
 
@@ -56,7 +55,6 @@ Install locally:
 - certbot-dns-cloudflare
 - curl
 - openssl
-- python3
 - ssh
 
 Example (macOS):
@@ -68,8 +66,7 @@ Additional requirements:
 
 - Cloudflare managing DNS for target domains
 - Cloudflare API token with DNS edit permissions
-- SSH access to the cPanel server
-- uapi available on the remote system
+- SSH access to the VPS (alias in ~/.ssh/config), with sudo and Docker on the remote
 
 ---
 
@@ -100,11 +97,11 @@ Edit config.env:
 
     CLOUDFLARE_API_TOKEN="your_token_here"
 
-    SSH_HOST="cpanel-host"
-
-    CPANEL_DOMAINS="example.com sub.example.com"
-
     VERIFY_DOMAINS="example.com sub.example.com"
+
+    VPS_HOST="myserver"
+    VPS_CERT_DIR="/opt/apps/caddy/certs"
+    VPS_VERIFY_DOMAIN="health.example.com"
 
 ---
 
@@ -113,6 +110,7 @@ Edit config.env:
 - Wildcards do NOT include apex domains
 - *.example.com does not include example.com
 - VERIFY_DOMAINS checks public TLS (Cloudflare edge if proxied)
+- VPS_VERIFY_DOMAIN should be a host Caddy serves directly, so the deploy can confirm the new certificate is live
 - Cloudflare credentials are generated at runtime and not stored
 
 ---
@@ -125,58 +123,35 @@ Edit config.env:
     sudo ./renew.sh run
     ./renew.sh verify
 
+`run` and `dry-run` need sudo for certbot; `deploy` escalates only to read the cert files and runs SSH as the invoking user either way.
+
 ---
 
 ## Commands
 
 check
-Validates configuration, dependencies, Cloudflare token, SSH, and cPanel UAPI
+Validates configuration, dependencies, Cloudflare token, and edge VPS access (SSH, cert dir, Caddy container)
 
 dry-run
 Runs full staging validation (no real certificate issued)
 
 run
-Issues or renews certificate, installs it, and runs status verification
+Issues or renews the certificate, deploys it to the VPS, and runs status verification
+
+deploy
+Pushes the already-issued certificate to the VPS and reloads Caddy — no reissue
 
 verify
 Checks public TLS using OpenSSL
 
 ssl-status
-Shows BOTH:
+Shows public edge TLS for each verify domain:
 
-Public edge TLS (Cloudflare):
 - subject
-- issuer (typically Google Trust Services)
+- issuer (Google Trust Services when proxied, Let's Encrypt when served by Caddy)
 - expiration
 - SANs
 - days remaining
-
-cPanel origin SSL inventory:
-- installed hosts
-- stored certificates
-- issuer (Let’s Encrypt)
-- expiration
-- validation type
-- SAN coverage
-
----
-
-## Example Output
-
-Public edge TLS:
-
-    example.com
-    Status: VALID
-    Issuer: Google Trust Services
-    Days left: 69
-
-Origin SSL:
-
-    example.com
-    Status: VALID
-    Issuer: Let's Encrypt
-    Days left: 85
-    Domains: *.example.com, example.com
 
 ---
 
@@ -186,26 +161,31 @@ Let's Encrypt certificates are valid for 90 days.
 
 Renew around 60 days.
 
-Use ssl-status to verify both edge and origin certificate timing.
+Use ssl-status to verify certificate timing.
+
+### Optional: renewal-tracker hook
+
+`LIFE_RENEWAL_SLUG` is an optional post-deploy hook into the operator's
+personal renewal tracker (a private `life` CLI that derives Apple Reminders):
+after a verified deploy, the current cycle's reminder is checked off and the
+next act-by reminder is derived from the new expiry.
+
+Leave it empty (the default) and the script is fully self-contained — the
+hook is skipped, and even when set it is warn-only and can never fail a
+deploy. The seam is generic: point it at any "renewal handled" command of
+your own by adapting `close_life_cycle` in `renew.sh`.
 
 ---
 
 ## Notes
 
-- Edge and origin certificates will not match; this is expected
-- Cloudflare always serves its own certificate to visitors
-- This script manages the origin certificate used between Cloudflare and the server
+- Edge and origin certificates will not match on proxied hosts; this is expected
+- Cloudflare always serves its own certificate to visitors of proxied hosts
+- This script manages the origin certificate used by Caddy on the VPS
 - If a domain fails verification, it is not reachable over HTTPS or not configured
 
 ---
 
-## Summary
+## History
 
-This project provides:
-
-- Automated wildcard certificate issuance
-- Secure DNS validation through Cloudflare
-- Automated deployment to cPanel via UAPI
-- Visibility into both edge and origin TLS layers
-
-This is full TLS lifecycle automation, not just certificate renewal.
+Earlier versions also installed the certificate on a cPanel origin via UAPI over SSH. That host was retired; the cPanel install path was removed 2026-07-08.
