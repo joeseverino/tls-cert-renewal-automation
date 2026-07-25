@@ -5,8 +5,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG_FILE="$SCRIPT_DIR/config.env"
 CF_INI=""
 
-USAGE="Usage: $(basename "$0") [check | dry-run | verify | ssl-status | deploy | run]
+USAGE="Usage: $(basename "$0") [plan | check | dry-run | verify | ssl-status | deploy | run]
 
+  plan        — render the derived non-secret issuance and consumer topology
   check       — test config, local dependencies, Cloudflare token, and each configured deploy target
   dry-run     — full certbot dry run against staging; no real cert issued (needs sudo)
   verify      — check the public/edge TLS cert on each configured verify domain
@@ -17,6 +18,7 @@ USAGE="Usage: $(basename "$0") [check | dry-run | verify | ssl-status | deploy |
 Deploy targets (configure either or both in config.env):
   cPanel/UAPI — set SSH_HOST + CPANEL_DOMAINS
   Caddy VPS   — set VPS_HOST (+ VPS_CERT_DIR, VPS_VERIFY_DOMAIN)
+  NPM API     — set NPM_URL + NPM_CERTIFICATE_ID + NPM credentials
 "
 
 CMD="${1:-run}"
@@ -70,6 +72,10 @@ load_config() {
   # shellcheck source=config.env
   source "$CONFIG_FILE"
 
+  if [[ -n "${HQ_RESOURCE_FILE:-}" ]]; then
+    load_hq_resource "$HQ_RESOURCE_FILE"
+  fi
+
   : "${CERTBOT_EMAIL:?Set CERTBOT_EMAIL in config.env}"
   : "${CERT_NAME:?Set CERT_NAME in config.env}"
   : "${CERTBOT_DOMAINS:?Set CERTBOT_DOMAINS in config.env}"
@@ -84,6 +90,19 @@ load_config() {
   [[ -n "${VPS_HOST:-}" ]] && VPS_ENABLED=true
   VPS_CERT_DIR="${VPS_CERT_DIR:-/opt/apps/caddy/certs}"
 
+  NPM_ENABLED=false
+  if [[ -n "${NPM_URL:-}" || -n "${NPM_CERTIFICATE_ID:-}" ]]; then
+    if [[ "$CMD" == "check" || "$CMD" == "deploy" || "$CMD" == "run" ]]; then
+      : "${NPM_URL:?Set NPM_URL when enabling the NPM target}"
+      : "${NPM_CERTIFICATE_ID:?Set NPM_CERTIFICATE_ID when enabling the NPM target}"
+      : "${NPM_EMAIL:?Inject NPM_EMAIL when enabling the NPM target}"
+      : "${NPM_PASSWORD:?Inject NPM_PASSWORD when enabling the NPM target}"
+    fi
+    NPM_URL="${NPM_URL%/}"
+    [[ "$NPM_URL" == */api ]] || NPM_URL="$NPM_URL/api"
+    NPM_ENABLED=true
+  fi
+
   CERT_LIVE="/etc/letsencrypt/live/$CERT_NAME"
 
   CERTBOT_FLAGS=()
@@ -96,6 +115,61 @@ load_config() {
   printf 'dns_cloudflare_api_token = %s\n' "$CLOUDFLARE_API_TOKEN" > "$CF_INI"
 
   trap cleanup EXIT
+}
+
+load_hq_resource() {
+  local manifest="$1"
+  command -v jq >/dev/null || {
+    echo "ERROR: jq is required when HQ_RESOURCE_FILE is configured." >&2
+    exit 1
+  }
+  [[ -r "$manifest" ]] || {
+    echo "ERROR: HQ resource contract is not readable: $manifest" >&2
+    exit 1
+  }
+  [[ "$(jq -r '.schema_version' "$manifest")" == "1" ]] || {
+    echo "ERROR: unsupported HQ resource schema version." >&2
+    exit 1
+  }
+  [[ "$(jq -r '.resource.kind' "$manifest")" == "tls.certificate" ]] || {
+    echo "ERROR: HQ resource must be kind tls.certificate." >&2
+    exit 1
+  }
+  [[ "$(jq -r '.resource.enabled' "$manifest")" == "true" ]] || {
+    echo "ERROR: HQ certificate resource is disabled." >&2
+    exit 1
+  }
+
+  CERT_NAME="$(jq -r '.resource.spec.certificate_name' "$manifest")"
+  CERTBOT_DOMAINS="$(jq -r '.resource.spec.domains | join(" ")' "$manifest")"
+  VERIFY_DOMAINS="$(
+    jq -r '[.resource.spec.consumers[].verify_domains[]] | unique | join(" ")' "$manifest"
+  )"
+
+  SSH_HOST="$(
+    jq -r '[.resource.spec.consumers[] | select(.kind == "cpanel")][0].connection_ref // ""' "$manifest"
+  )"
+  CPANEL_DOMAINS="$(
+    jq -r '[.resource.spec.consumers[] | select(.kind == "cpanel")][0].install_domains // [] | join(" ")' "$manifest"
+  )"
+  VPS_HOST="$(
+    jq -r '[.resource.spec.consumers[] | select(.kind == "caddy")][0].connection_ref // ""' "$manifest"
+  )"
+  VPS_CERT_DIR="$(
+    jq -r '[.resource.spec.consumers[] | select(.kind == "caddy")][0].certificate_directory // ""' "$manifest"
+  )"
+  VPS_VERIFY_DOMAIN="$(
+    jq -r '[.resource.spec.consumers[] | select(.kind == "caddy")][0].verify_domains[0] // ""' "$manifest"
+  )"
+  NPM_CERTIFICATE_ID="$(
+    jq -r '[.resource.spec.consumers[] | select(.kind == "npm")][0].certificate_id // ""' "$manifest"
+  )"
+  NPM_CONNECTION_REF="$(
+    jq -r '[.resource.spec.consumers[] | select(.kind == "npm")][0].connection_ref // ""' "$manifest"
+  )"
+  NPM_VERIFY_DOMAINS="$(
+    jq -r '[.resource.spec.consumers[] | select(.kind == "npm")][0].verify_domains // [] | join(" ")' "$manifest"
+  )"
 }
 
 # ── Shared certificate helpers ────────────────────────────────────────────────
@@ -472,11 +546,82 @@ deploy_vps() {
   fi
 }
 
+# ── Deploy target: Nginx Proxy Manager API ───────────────────────────────────
+
+npm_token() {
+  jq -nc --arg identity "$NPM_EMAIL" --arg secret "$NPM_PASSWORD" \
+    '{identity:$identity,secret:$secret}' \
+    | curl -fsS "${NPM_URL%/}/tokens" \
+        -H "Content-Type: application/json" \
+        -H "Accept: application/json" \
+        --data @- \
+    | jq -er '.token'
+}
+
+live_cert_fingerprint() {
+  local domain="$1"
+  echo | openssl s_client \
+    -connect "$domain:443" \
+    -servername "$domain" 2>/dev/null \
+    | openssl x509 -noout -fingerprint -sha256 2>/dev/null \
+    | cut -d= -f2
+}
+
+deploy_npm() {
+  local token tmpdir expected_fingerprint domain live_fingerprint
+  echo "==> Deploying cert to Nginx Proxy Manager ..."
+
+  token="$(npm_token)"
+  tmpdir="$(mktemp -d)"
+  trap 'rm -rf "$tmpdir"; cleanup' EXIT
+  read_cert_file "$CERT_LIVE/fullchain.pem" "$tmpdir/fullchain.pem"
+  read_cert_file "$CERT_LIVE/privkey.pem" "$tmpdir/privkey.pem"
+
+  jq -n \
+    --rawfile certificate "$tmpdir/fullchain.pem" \
+    --rawfile certificate_key "$tmpdir/privkey.pem" \
+    '{certificate:$certificate,certificate_key:$certificate_key}' \
+    | curl -fsS \
+        "${NPM_URL%/}/nginx/certificates/validate" \
+        -H "Authorization: Bearer ${token}" \
+        -H "Content-Type: application/json" \
+        --data-binary @- >/dev/null
+  ok "NPM accepted the certificate and private-key pair"
+
+  jq -n \
+    --rawfile certificate "$tmpdir/fullchain.pem" \
+    --rawfile certificate_key "$tmpdir/privkey.pem" \
+    '{certificate:$certificate,certificate_key:$certificate_key}' \
+    | curl -fsS \
+        "${NPM_URL%/}/nginx/certificates/${NPM_CERTIFICATE_ID}/upload" \
+        -H "Authorization: Bearer ${token}" \
+        -H "Content-Type: application/json" \
+        --data-binary @- >/dev/null
+  rm -rf "$tmpdir"
+  trap cleanup EXIT
+  ok "NPM custom certificate ${NPM_CERTIFICATE_ID} updated"
+
+  expected_fingerprint="$(
+    read_cert_file "$CERT_LIVE/fullchain.pem" /dev/stdout \
+      | openssl x509 -noout -fingerprint -sha256 \
+      | cut -d= -f2
+  )"
+  for domain in ${NPM_VERIFY_DOMAINS:-}; do
+    live_fingerprint="$(live_cert_fingerprint "$domain")"
+    if [[ -n "$live_fingerprint" && "$live_fingerprint" == "$expected_fingerprint" ]]; then
+      ok "$domain serves the deployed NPM certificate"
+    else
+      fail "$domain is not serving the deployed NPM certificate"
+      return 1
+    fi
+  done
+}
+
 # ── Deploy dispatch ───────────────────────────────────────────────────────────
 
 deploy_targets() {
-  if ! $CPANEL_ENABLED && ! $VPS_ENABLED; then
-    echo "ERROR: no deploy target configured — set SSH_HOST + CPANEL_DOMAINS (cPanel) and/or VPS_HOST (Caddy VPS)." >&2
+  if ! $CPANEL_ENABLED && ! $VPS_ENABLED && ! $NPM_ENABLED; then
+    echo "ERROR: no deploy target configured — enable cPanel, Caddy VPS, and/or NPM." >&2
     exit 1
   fi
 
@@ -494,6 +639,11 @@ deploy_targets() {
 
   if $VPS_ENABLED; then
     deploy_vps "$expiry"
+  fi
+
+  if $NPM_ENABLED; then
+    echo ""
+    deploy_npm
   fi
 
   close_life_cycle "$expiry"
@@ -568,7 +718,10 @@ cmd_check() {
   $VPS_ENABLED \
     && ok "VPS: $VPS_HOST → $VPS_CERT_DIR" \
     || warn "VPS target not configured (VPS_HOST) — skipped"
-  if ! $CPANEL_ENABLED && ! $VPS_ENABLED; then
+  $NPM_ENABLED \
+    && ok "NPM: $NPM_URL certificate $NPM_CERTIFICATE_ID" \
+    || warn "NPM target not configured (NPM_URL + NPM_CERTIFICATE_ID) — skipped"
+  if ! $CPANEL_ENABLED && ! $VPS_ENABLED && ! $NPM_ENABLED; then
     fail "no deploy target configured"
     pass=false
   fi
@@ -629,6 +782,17 @@ cmd_check() {
     fi
   fi
 
+  if $NPM_ENABLED; then
+    echo ""
+    echo "--- Nginx Proxy Manager target ---"
+    if npm_token >/dev/null; then
+      ok "NPM API authentication succeeded"
+    else
+      fail "NPM API authentication failed"
+      pass=false
+    fi
+  fi
+
   echo ""
   if $pass; then
     echo "✓ All checks passed. Next: sudo $(basename "$0") dry-run"
@@ -636,6 +800,25 @@ cmd_check() {
     echo "✗ Fix the issues above before continuing."
     exit 1
   fi
+}
+
+# ── plan ──────────────────────────────────────────────────────────────────────
+
+cmd_plan() {
+  load_config
+  echo "Certificate: $CERT_NAME"
+  echo "Issue names: $CERTBOT_DOMAINS"
+  echo "Verify names: $VERIFY_DOMAINS"
+  echo "Consumers:"
+  $CPANEL_ENABLED \
+    && echo "  - cPanel: $SSH_HOST ($CPANEL_DOMAINS)" \
+    || echo "  - cPanel: disabled"
+  $VPS_ENABLED \
+    && echo "  - Caddy: $VPS_HOST → $VPS_CERT_DIR (${VPS_VERIFY_DOMAIN:-no live verification name})" \
+    || echo "  - Caddy: disabled"
+  $NPM_ENABLED \
+    && echo "  - NPM: ${NPM_CONNECTION_REF:-runtime connection} certificate $NPM_CERTIFICATE_ID (${NPM_VERIFY_DOMAINS:-no live verification names})" \
+    || echo "  - NPM: disabled"
 }
 
 # ── dry-run ───────────────────────────────────────────────────────────────────
@@ -725,6 +908,7 @@ cmd_run() {
 # ── Dispatch ──────────────────────────────────────────────────────────────────
 
 case "$CMD" in
+  plan)         cmd_plan ;;
   check)        cmd_check ;;
   dry-run)      cmd_dry_run ;;
   verify)       cmd_verify ;;
