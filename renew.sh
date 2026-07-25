@@ -269,42 +269,41 @@ cpanel_install_cert() {
   local domain="$1"
   echo "  Installing $domain ..."
 
-  local tmpdir cert_pem key_pem chain_pem result
+  local tmpdir cert_public_key key_public_key result
   tmpdir="$(mktemp -d)"
+  trap 'rm -rf "$tmpdir"; cleanup' EXIT
   read_cert_file "$CERT_LIVE/cert.pem" "$tmpdir/cert.pem"
   read_cert_file "$CERT_LIVE/privkey.pem" "$tmpdir/privkey.pem"
   read_cert_file "$CERT_LIVE/chain.pem" "$tmpdir/chain.pem"
-  cert_pem="$(cat "$tmpdir/cert.pem")"
-  key_pem="$(cat "$tmpdir/privkey.pem")"
-  chain_pem="$(cat "$tmpdir/chain.pem")"
-  rm -rf "$tmpdir"
+
+  cert_public_key="$(
+    openssl x509 -in "$tmpdir/cert.pem" -pubkey -noout \
+      | openssl pkey -pubin -outform DER 2>/dev/null \
+      | openssl dgst -sha256
+  )"
+  key_public_key="$(
+    openssl pkey -in "$tmpdir/privkey.pem" -pubout -outform DER 2>/dev/null \
+      | openssl dgst -sha256
+  )"
+  if [[ -z "$cert_public_key" || "$cert_public_key" != "$key_public_key" ]]; then
+    rm -rf "$tmpdir"
+    trap cleanup EXIT
+    fail "$domain — local certificate and private key do not match"
+    return 1
+  fi
 
   result="$(
-    as_user ssh "$SSH_HOST" DOMAIN="$domain" bash <<EOF
-set -euo pipefail
-
-tmpdir="\$(mktemp -d)"
-trap 'rm -rf "\$tmpdir"' EXIT
-
-cat > "\$tmpdir/cert.pem" <<'CERT_EOF'
-$cert_pem
-CERT_EOF
-
-cat > "\$tmpdir/privkey.pem" <<'KEY_EOF'
-$key_pem
-KEY_EOF
-
-cat > "\$tmpdir/chain.pem" <<'CHAIN_EOF'
-$chain_pem
-CHAIN_EOF
-
-uapi --output=json SSL install_ssl \\
-  domain="\$DOMAIN" \\
-  cert="\$(cat "\$tmpdir/cert.pem")" \\
-  key="\$(cat "\$tmpdir/privkey.pem")" \\
-  cabundle="\$(cat "\$tmpdir/chain.pem")"
-EOF
+    jq -n \
+      --arg domain "$domain" \
+      --rawfile cert "$tmpdir/cert.pem" \
+      --rawfile key "$tmpdir/privkey.pem" \
+      --rawfile cabundle "$tmpdir/chain.pem" \
+      '{domain:$domain,cert:$cert,key:$key,cabundle:$cabundle}' \
+      | as_user ssh "$SSH_HOST" \
+          'uapi --input=json --output=json SSL install_ssl'
   )"
+  rm -rf "$tmpdir"
+  trap cleanup EXIT
 
   python3 - "$domain" "$result" <<'PY'
 import json
