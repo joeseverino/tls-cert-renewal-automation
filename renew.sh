@@ -499,21 +499,22 @@ deploy_vps() {
 
   echo "==> Deploying cert to VPS ($VPS_HOST) ..."
 
-  local tmpdir
-  tmpdir="$(mktemp -d)"
-
-  read_cert_file "$CERT_LIVE/fullchain.pem" "$tmpdir/fullchain.pem"
-  read_cert_file "$CERT_LIVE/privkey.pem" "$tmpdir/privkey.pem"
-  chmod 644 "$tmpdir/fullchain.pem"
-  chmod 600 "$tmpdir/privkey.pem"
-
-  as_user scp "$tmpdir/fullchain.pem" "$tmpdir/privkey.pem" "$VPS_HOST:/tmp/"
-  rm -rf "$tmpdir"
+  # The script runs as root to read Certbot's lineage, while SSH must run as
+  # the real operator for host aliases and keys. Stream across that boundary;
+  # a root-owned mktemp directory is intentionally not traversable by the
+  # downgraded SSH process.
+  read_cert_file "$CERT_LIVE/fullchain.pem" /dev/stdout \
+    | as_user ssh "$VPS_HOST" \
+        'umask 077; cat > /tmp/severino-hq-fullchain.pem'
+  read_cert_file "$CERT_LIVE/privkey.pem" /dev/stdout \
+    | as_user ssh "$VPS_HOST" \
+        'umask 077; cat > /tmp/severino-hq-privkey.pem'
 
   # --force: a plain reload no-ops when the Caddyfile text is unchanged and
   # never re-reads cert files that changed underneath it.
   as_user ssh "$VPS_HOST" "
-    sudo mv /tmp/fullchain.pem /tmp/privkey.pem ${VPS_CERT_DIR}/
+    sudo mv /tmp/severino-hq-fullchain.pem ${VPS_CERT_DIR}/fullchain.pem
+    sudo mv /tmp/severino-hq-privkey.pem ${VPS_CERT_DIR}/privkey.pem
     sudo chmod 644 ${VPS_CERT_DIR}/fullchain.pem
     sudo chmod 600 ${VPS_CERT_DIR}/privkey.pem
     sudo docker exec caddy caddy reload --config /etc/caddy/Caddyfile --force
