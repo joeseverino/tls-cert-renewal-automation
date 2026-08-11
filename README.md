@@ -115,6 +115,19 @@ Edit config.env:
 
 Configure at least one deploy target. Unconfigured targets are skipped cleanly â€” `check` reports each target's status.
 
+### Severino HQ desired state
+
+HQ can emit the complete non-secret certificate topology as a versioned JSON
+contract:
+
+    python manage.py infrastructure_controller export \
+      --resource jseverino-wildcard > /path/to/jseverino-wildcard.json
+
+Set `HQ_RESOURCE_FILE` to that file. The automation then derives the certificate
+name, complete SAN inventory, verification names, and cPanel/Caddy/NPM consumer
+configuration from HQ. Runtime credentials remain injected separately and are
+never written to the contract or reported back to HQ.
+
 ---
 
 ## Configuration Notes
@@ -130,6 +143,7 @@ Configure at least one deploy target. Unconfigured targets are skipped cleanly â
 ## Usage
 
     ./renew.sh check
+    ./renew.sh plan
     sudo ./renew.sh dry-run
     ./renew.sh ssl-status
     sudo ./renew.sh run
@@ -143,6 +157,10 @@ Configure at least one deploy target. Unconfigured targets are skipped cleanly â
 
 check
 Validates configuration, dependencies, Cloudflare token, and each configured deploy target (cPanel: SSH + UAPI; VPS: SSH, cert dir, Caddy container)
+
+plan
+Renders the derived non-secret issuance and consumer topology without calling
+any provider or reading certificate files
 
 dry-run
 Runs full staging validation (no real certificate issued)
