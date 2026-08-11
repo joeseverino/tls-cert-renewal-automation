@@ -50,7 +50,7 @@ read_cert_file() {
   if [[ -r "$src" ]]; then
     cat "$src" > "$dest"
   else
-    sudo cat "$src" > "$dest"
+    sudo cat "$src" | tee "$dest" >/dev/null
   fi
 }
 
